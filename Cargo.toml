@@ -1,0 +1,23 @@
+[package]
+name = "laravel-rust-plunk"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+authors = ["Kitze <kitze@kitze.io>"]
+repository = "https://github.com/kitze/laravel-rust-plunk"
+readme = "README.md"
+description = "Plunk Next HTTP mail transport, transactional client, events, and contacts for Laravel for Rust."
+keywords = ["laravel", "plunk", "mail", "email", "transactional"]
+categories = ["web-programming", "api-bindings", "email"]
+
+[dependencies]
+laravel-rust = { version = "0.2.0", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+url = "2.5"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros"] }
