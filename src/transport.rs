@@ -53,6 +53,12 @@ impl Transport for PlunkTransport {
             )
             .into());
         }
+        if email.reply_to().len() > 1 {
+            return Err(PlunkError::UnsupportedFeature(
+                "Plunk /v1/send supports at most one reply_to address.".into(),
+            )
+            .into());
+        }
 
         let to: Vec<String> = email.to().iter().map(|a| a.email().to_owned()).collect();
         if to.is_empty() {

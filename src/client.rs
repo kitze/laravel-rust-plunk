@@ -167,6 +167,14 @@ impl PlunkClient {
                     field_errors: err.errors,
                 });
             }
+            return Err(PlunkError::Api {
+                status_code: status,
+                code: "API_FAILURE".into(),
+                message: truncate_body(&body),
+                request_id: None,
+                suggestion: None,
+                field_errors: Vec::new(),
+            });
         }
         if (200..300).contains(&status) {
             return Ok(());
@@ -266,26 +274,98 @@ fn parse_track_or_contact_response<T: DeserializeOwned>(
     let status = response.status().as_u16();
     let body = response.text();
 
-    // Plunk Next may return either `{ "success": true, "data": ... }` or flat JSON fields.
-    if let Ok(env) = serde_json::from_str::<PlunkEnvelope<T>>(&body) {
-        if env.success && (200..300).contains(&status) {
-            if let Some(data) = env.data {
-                return Ok(data);
-            }
-        } else if let Some(err) = env.error {
+    let Ok(raw) = serde_json::from_str::<Value>(&body) else {
+        return Err(PlunkError::Api {
+            status_code: status,
+            code: "UNEXPECTED_RESPONSE".into(),
+            message: format!(
+                "Plunk returned HTTP {status} with an unrecognised body: {}",
+                truncate_body(&body)
+            ),
+            request_id: None,
+            suggestion: None,
+            field_errors: Vec::new(),
+        });
+    };
+
+    if let Some(obj) = raw.as_object() {
+        let success_field = obj.get("success");
+        if let Some(val) = success_field
+            && val.as_bool().is_none()
+        {
             return Err(PlunkError::Api {
-                status_code: err.status_code.unwrap_or(status),
-                code: err.code,
-                message: err.message,
-                request_id: err.request_id,
-                suggestion: err.suggestion,
-                field_errors: err.errors,
+                status_code: status,
+                code: "UNEXPECTED_RESPONSE".into(),
+                message: format!(
+                    "Plunk returned HTTP {status} with an invalid `success` field: {}",
+                    truncate_body(&body)
+                ),
+                request_id: None,
+                suggestion: None,
+                field_errors: Vec::new(),
+            });
+        }
+
+        let explicit_failure = success_field == Some(&Value::Bool(false));
+        if explicit_failure || !(200..300).contains(&status) {
+            if let Some(err_val) = obj.get("error")
+                && let Ok(err) = serde_json::from_value::<PlunkErrorBody>(err_val.clone())
+            {
+                return Err(PlunkError::Api {
+                    status_code: err.status_code.unwrap_or(status),
+                    code: err.code,
+                    message: err.message,
+                    request_id: err.request_id,
+                    suggestion: err.suggestion,
+                    field_errors: err.errors,
+                });
+            }
+            return Err(PlunkError::Api {
+                status_code: status,
+                code: if explicit_failure {
+                    "API_FAILURE".into()
+                } else {
+                    "UNEXPECTED_RESPONSE".into()
+                },
+                message: truncate_body(&body),
+                request_id: None,
+                suggestion: None,
+                field_errors: Vec::new(),
+            });
+        }
+
+        // Plunk Next may return either `{ "success": true, "data": ... }` or flat JSON fields.
+        // Only treat `"data"` as an envelope payload when `"success": true` is present (since
+        // flat `PlunkContact` objects also have their own `"data"` custom-properties field!).
+        if success_field == Some(&Value::Bool(true))
+            && let Some(data) = obj.get("data")
+        {
+            if data.is_null() {
+                return Err(PlunkError::Api {
+                    status_code: status,
+                    code: "MISSING_DATA".into(),
+                    message: "Plunk reported success=true with a null data payload.".into(),
+                    request_id: None,
+                    suggestion: None,
+                    field_errors: Vec::new(),
+                });
+            }
+            return serde_json::from_value::<T>(data.clone()).map_err(|_| PlunkError::Api {
+                status_code: status,
+                code: "UNEXPECTED_RESPONSE".into(),
+                message: format!(
+                    "Plunk returned HTTP {status} with an invalid `data` payload: {}",
+                    truncate_body(&body)
+                ),
+                request_id: None,
+                suggestion: None,
+                field_errors: Vec::new(),
             });
         }
     }
 
     if (200..300).contains(&status)
-        && let Ok(flat) = serde_json::from_str::<T>(&body)
+        && let Ok(flat) = serde_json::from_value::<T>(raw)
     {
         return Ok(flat);
     }

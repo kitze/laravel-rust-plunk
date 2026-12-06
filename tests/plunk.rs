@@ -270,3 +270,85 @@ async fn direct_client_events_contacts_and_error_envelopes_work(
 
     Ok(())
 }
+
+#[laravel::test(app = create)]
+async fn rejects_success_false_envelopes_malformed_data_and_multiple_reply_to(
+    app: Application,
+) -> laravel::Result<()> {
+    let _http = client::fake()
+        .with(
+            "https://next-api.useplunk.com/v1/contacts/subscribe",
+            client::response()
+                .status(200)
+                .json(json!({ "success": false })),
+        )
+        .with(
+            "https://next-api.useplunk.com/v1/track",
+            client::sequence()
+                .push(client::response().status(200).json(json!({ "success": false })))
+                .push(
+                    client::response()
+                        .status(200)
+                        .json(json!({ "success": true, "data": { "contact": 123 } })),
+                ),
+        );
+
+    let plunk = app.resolve::<PlunkClient>().await;
+
+    // HTTP 200 with `{"success": false}` on subscribe must fail, never succeed.
+    let sub_err = plunk
+        .subscribe("alice@example.com")
+        .await
+        .expect_err("success=false must fail subscribe");
+    assert!(matches!(
+        sub_err,
+        PlunkError::Api {
+            status_code: 200,
+            ref code,
+            ..
+        } if code == "API_FAILURE"
+    ));
+
+    // HTTP 200 with `{"success": false}` on track_event must fail, never fall back to empty flat result.
+    let track_fail = plunk
+        .track_event(&PlunkTrackEventRequest::new("signup", "alice@example.com"))
+        .await
+        .expect_err("success=false must fail track_event");
+    assert!(matches!(
+        track_fail,
+        PlunkError::Api {
+            status_code: 200,
+            ref code,
+            ..
+        } if code == "API_FAILURE"
+    ));
+
+    // HTTP 200 with malformed `data` inside an envelope must fail, never fall back to empty flat result.
+    let track_bad_data = plunk
+        .track_event(&PlunkTrackEventRequest::new("signup", "alice@example.com"))
+        .await
+        .expect_err("malformed envelope data must fail track_event");
+    assert!(matches!(
+        track_bad_data,
+        PlunkError::Api {
+            status_code: 200,
+            ref code,
+            ..
+        } if code == "UNEXPECTED_RESPONSE"
+    ));
+
+    // Multiple reply_to addresses on Laravel Message fail explicitly.
+    let multi_reply_err = mail::to("alice@example.com")
+        .send(
+            Message::new()
+                .subject("Multi reply-to")
+                .text("Body")
+                .reply_to("first@flavors.design")
+                .reply_to("second@flavors.design"),
+        )
+        .await
+        .expect_err("multiple reply_to must fail explicitly");
+    assert!(multi_reply_err.to_string().contains("reply_to"));
+
+    Ok(())
+}
