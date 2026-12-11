@@ -201,7 +201,7 @@ Plunk Next HTTP mail transport, transactional client, events, and contacts for L
 
 # laravel-rust-plunk
 
-Plunk Next HTTP mail transport, transactional client, events, and contacts for **Laravel for Rust** (`laravel-rust >= 0.2.0`).
+Plunk Next HTTP mail transport, transactional client, events, and contacts for **Laravel for Rust** (`laravel-rust >= 0.3.0`).
 
 ## Features
 
