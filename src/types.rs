@@ -42,19 +42,45 @@ impl PlunkSender {
         {
             let email = trimmed[lt + 1..gt].trim();
             if !email.is_empty() && !email.contains(['<', '>']) {
-                let raw_name = trimmed[..lt].trim().trim_matches('"').trim();
-                return if raw_name.is_empty() {
+                let raw_name = unquote_display_name(trimmed[..lt].trim());
+                let name = raw_name.trim();
+                return if name.is_empty() {
                     Self::Email(email.to_owned())
                 } else {
                     Self::Named {
                         email: email.to_owned(),
-                        name: raw_name.to_owned(),
+                        name: name.to_owned(),
                     }
                 };
             }
         }
         Self::Email(trimmed.to_owned())
     }
+}
+
+fn unquote_display_name(raw: &str) -> String {
+    let Some(inner) = raw.strip_prefix('"') else {
+        return raw.to_owned();
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next() {
+                Some(escaped) => out.push(escaped),
+                None => return raw.to_owned(),
+            },
+            '"' => {
+                return if chars.as_str().is_empty() {
+                    out
+                } else {
+                    raw.to_owned()
+                };
+            }
+            other => out.push(other),
+        }
+    }
+    raw.to_owned()
 }
 
 /// Request payload for `POST /v1/send`.
@@ -142,7 +168,6 @@ pub struct PlunkSentEmail {
 /// Successful data payload returned by `POST /v1/send`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PlunkSendResult {
-    #[serde(default)]
     pub emails: Vec<PlunkSentEmail>,
     #[serde(default)]
     pub timestamp: String,
@@ -153,9 +178,9 @@ impl PlunkSendResult {
     #[must_use]
     pub fn first_message_id(&self) -> Option<&str> {
         self.emails
-            .first()
-            .map(|e| e.email.as_str())
-            .filter(|id| !id.trim().is_empty())
+            .iter()
+            .map(|e| e.email.trim())
+            .find(|id| !id.is_empty())
     }
 }
 
@@ -204,6 +229,19 @@ pub struct PlunkTrackEventResult {
     pub timestamp: Option<String>,
 }
 
+impl PlunkTrackEventResult {
+    pub(crate) fn has_result_data(&self) -> bool {
+        [
+            self.contact.as_deref(),
+            self.event.as_deref(),
+            self.timestamp.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| !value.trim().is_empty())
+    }
+}
+
 /// Request payload for `POST /v1/contacts`.
 #[derive(Debug, Clone, Serialize)]
 pub struct PlunkContactRequest {
@@ -234,7 +272,6 @@ impl PlunkContactRequest {
 pub struct PlunkContact {
     pub id: String,
     pub email: String,
-    #[serde(default)]
     pub subscribed: bool,
     #[serde(default)]
     pub data: Value,

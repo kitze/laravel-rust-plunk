@@ -352,3 +352,290 @@ async fn rejects_success_false_envelopes_malformed_data_and_multiple_reply_to(
 
     Ok(())
 }
+
+#[test]
+fn sender_parse_decodes_rfc5322_quoted_pairs_and_first_message_id_skips_blank_entries() {
+    use laravel_rust_plunk::{PlunkSendResult, PlunkSentContact, PlunkSentEmail};
+
+    assert_eq!(
+        PlunkSender::parse(r#""Alice \"AJ\" Smith" <alice@example.com>"#),
+        PlunkSender::Named {
+            email: "alice@example.com".into(),
+            name: r#"Alice "AJ" Smith"#.into(),
+        }
+    );
+    assert_eq!(
+        PlunkSender::parse(r#""Alice \\ Bob" <alice@example.com>"#),
+        PlunkSender::Named {
+            email: "alice@example.com".into(),
+            name: r#"Alice \ Bob"#.into(),
+        }
+    );
+    assert_eq!(
+        PlunkSender::parse(r#""Smith, Alice" <alice@example.com>"#),
+        PlunkSender::Named {
+            email: "alice@example.com".into(),
+            name: "Smith, Alice".into(),
+        }
+    );
+    assert_eq!(
+        PlunkSender::parse(r#""Alice \"" <alice@example.com>"#),
+        PlunkSender::Named {
+            email: "alice@example.com".into(),
+            name: r#"Alice ""#.into(),
+        }
+    );
+
+    let empty = PlunkSendResult {
+        emails: vec![],
+        timestamp: String::new(),
+    };
+    assert_eq!(empty.first_message_id(), None);
+
+    let all_blank = PlunkSendResult {
+        emails: vec![PlunkSentEmail {
+            contact: PlunkSentContact {
+                id: "c1".into(),
+                email: "a@example.com".into(),
+            },
+            email: "   ".into(),
+        }],
+        timestamp: String::new(),
+    };
+    assert_eq!(all_blank.first_message_id(), None);
+
+    let blank_then_valid = PlunkSendResult {
+        emails: vec![
+            PlunkSentEmail {
+                contact: PlunkSentContact {
+                    id: "c1".into(),
+                    email: "a@example.com".into(),
+                },
+                email: "  ".into(),
+            },
+            PlunkSentEmail {
+                contact: PlunkSentContact {
+                    id: "c2".into(),
+                    email: "b@example.com".into(),
+                },
+                email: " eml_valid_2 ".into(),
+            },
+            PlunkSentEmail {
+                contact: PlunkSentContact {
+                    id: "c3".into(),
+                    email: "c@example.com".into(),
+                },
+                email: "eml_valid_3".into(),
+            },
+        ],
+        timestamp: String::new(),
+    };
+    assert_eq!(blank_then_valid.first_message_id(), Some("eml_valid_2"));
+}
+
+#[laravel::test(app = create)]
+async fn subscription_rejects_incomplete_errors_malformed_json_and_accepts_204(
+    app: Application,
+) -> laravel::Result<()> {
+    let _http = client::fake()
+        .with(
+            "https://next-api.useplunk.com/v1/contacts/subscribe",
+            client::sequence()
+                .push(client::response().status(200).json(json!({
+                    "success": false,
+                    "error": { "message": "Contact not found" }
+                })))
+                .push(client::response().status(200).body("<html>gateway ok</html>"))
+                .push(client::response().status(200).body(""))
+                .push(client::response().status(200).json(json!({ "success": "true" })))
+                .push(client::response().status(204).body("")),
+        )
+        .with(
+            "https://next-api.useplunk.com/v1/contacts/unsubscribe",
+            client::response().status(200).json(json!({
+                "success": false,
+                "error": { "message": "Already unsubscribed" }
+            })),
+        );
+
+    let plunk = app.resolve::<PlunkClient>().await;
+
+    let err = plunk.subscribe("a@example.com").await.expect_err("incomplete failure must fail");
+    assert!(matches!(err, PlunkError::Api { ref message, .. } if message == "Contact not found"));
+
+    let err = plunk.subscribe("a@example.com").await.expect_err("malformed json must fail");
+    assert!(matches!(err, PlunkError::Api { ref code, .. } if code == "UNEXPECTED_RESPONSE"));
+
+    let err = plunk.subscribe("a@example.com").await.expect_err("empty 200 must fail");
+    assert!(matches!(err, PlunkError::Api { ref code, .. } if code == "UNEXPECTED_RESPONSE"));
+
+    let err = plunk.subscribe("a@example.com").await.expect_err("non-bool success must fail");
+    assert!(matches!(err, PlunkError::Api { ref code, .. } if code == "UNEXPECTED_RESPONSE"));
+
+    plunk.subscribe("a@example.com").await?;
+
+    let err = plunk
+        .unsubscribe("a@example.com")
+        .await
+        .expect_err("unsubscribe incomplete failure must fail");
+    assert!(matches!(err, PlunkError::Api { ref message, .. } if message == "Already unsubscribed"));
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn send_preserves_structured_errors_and_rejects_empty_or_missing_emails(
+    app: Application,
+) -> laravel::Result<()> {
+    let _http = client::fake().with(
+        "https://next-api.useplunk.com/v1/send",
+        client::sequence()
+            .push(client::response().status(422).json(json!({
+                "success": false,
+                "data": { "emails": "invalid" },
+                "error": {
+                    "code": "VALIDATION_ERROR",
+                    "message": "Invalid recipient",
+                    "requestId": "req_422_diag"
+                }
+            })))
+            .push(client::response().status(200).json(json!({
+                "success": true,
+                "data": {}
+            })))
+            .push(client::response().status(200).json(json!({
+                "success": true,
+                "data": { "unexpected": true }
+            })))
+            .push(client::response().status(200).json(json!({
+                "success": true,
+                "data": { "emails": [], "timestamp": "2026-12-04T07:00:00Z" }
+            }))),
+    );
+
+    let plunk = app.resolve::<PlunkClient>().await;
+    let req = PlunkSendRequest::new("alice@example.com", "Hi", "<p>Hi</p>");
+
+    let err = plunk.send(&req).await.expect_err("422 with diagnostic data must preserve error");
+    assert!(matches!(
+        err,
+        PlunkError::Api {
+            status_code: 422,
+            ref code,
+            ref request_id,
+            ..
+        } if code == "VALIDATION_ERROR" && request_id.as_deref() == Some("req_422_diag")
+    ));
+
+    let err = plunk.send(&req).await.expect_err("empty data object must fail");
+    assert!(matches!(err, PlunkError::Api { ref code, .. } if code == "UNEXPECTED_RESPONSE"));
+
+    let err = plunk.send(&req).await.expect_err("unrelated data object must fail");
+    assert!(matches!(err, PlunkError::Api { ref code, .. } if code == "UNEXPECTED_RESPONSE"));
+
+    let err = plunk.send(&req).await.expect_err("empty emails array must fail");
+    assert!(matches!(err, PlunkError::Api { ref code, .. } if code == "MISSING_DELIVERY_RESULT"));
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn track_rejects_unrelated_objects_and_contacts_handle_flat_and_subscribed_strictly(
+    app: Application,
+) -> laravel::Result<()> {
+    let _http = client::fake()
+        .with(
+            "https://next-api.useplunk.com/v1/track",
+            client::sequence()
+                .push(client::response().status(200).json(json!({})))
+                .push(client::response().status(200).json(json!({
+                    "error": { "code": "INVALID_EVENT", "message": "Event rejected" }
+                })))
+                .push(client::response().status(200).json(json!({
+                    "success": true,
+                    "data": { "unexpected": "value" }
+                })))
+                .push(client::response().status(200).json(json!({
+                    "success": true,
+                    "data": { "event": "user.signed_up" }
+                }))),
+        )
+        .with(
+            "https://next-api.useplunk.com/v1/contacts",
+            client::sequence()
+                .push(client::response().status(200).json(json!({
+                    "success": true,
+                    "id": "cnt_flat_1",
+                    "email": "alice@example.com",
+                    "subscribed": true,
+                    "data": { "plan": "pro" }
+                })))
+                .push(client::response().status(200).json(json!({
+                    "success": true,
+                    "id": "cnt_flat_2",
+                    "email": "bob@example.com",
+                    "subscribed": false,
+                    "data": null
+                })))
+                .push(client::response().status(200).json(json!({
+                    "id": "cnt_flat_3",
+                    "email": "carol@example.com",
+                    "subscribed": true
+                })))
+                .push(client::response().status(200).json(json!({
+                    "id": "cnt_missing_sub",
+                    "email": "dave@example.com"
+                })))
+                .push(client::response().status(200).json(json!({
+                    "id": "cnt_null_sub",
+                    "email": "eve@example.com",
+                    "subscribed": null
+                }))),
+        );
+
+    let plunk = app.resolve::<PlunkClient>().await;
+    let track_req = PlunkTrackEventRequest::new("user.signed_up", "alice@example.com");
+
+    assert!(plunk.track_event(&track_req).await.is_err());
+    let err = plunk.track_event(&track_req).await.expect_err("error object on 200 must fail");
+    assert!(matches!(err, PlunkError::Api { ref code, .. } if code == "INVALID_EVENT"));
+    assert!(plunk.track_event(&track_req).await.is_err());
+    let ok = plunk.track_event(&track_req).await?;
+    assert_eq!(ok.event.as_deref(), Some("user.signed_up"));
+
+    let c1 = plunk
+        .upsert_contact(&PlunkContactRequest::new("alice@example.com", true))
+        .await?;
+    assert_eq!(c1.id, "cnt_flat_1");
+    assert!(c1.subscribed);
+    assert_eq!(c1.data["plan"], "pro");
+
+    let c2 = plunk
+        .upsert_contact(&PlunkContactRequest::new("bob@example.com", false))
+        .await?;
+    assert_eq!(c2.id, "cnt_flat_2");
+    assert!(!c2.subscribed);
+    assert!(c2.data.is_null());
+
+    let c3 = plunk
+        .upsert_contact(&PlunkContactRequest::new("carol@example.com", true))
+        .await?;
+    assert_eq!(c3.id, "cnt_flat_3");
+    assert!(c3.subscribed);
+
+    // Omitted or null `subscribed` must not silently deserialize as `false`.
+    assert!(
+        plunk
+            .upsert_contact(&PlunkContactRequest::new("dave@example.com", true))
+            .await
+            .is_err()
+    );
+    assert!(
+        plunk
+            .upsert_contact(&PlunkContactRequest::new("eve@example.com", true))
+            .await
+            .is_err()
+    );
+
+    Ok(())
+}
